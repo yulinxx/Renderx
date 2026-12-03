@@ -1194,8 +1194,10 @@ namespace Render
              * 与 rxSessionSetClearColor 同一语义。相机移动只需更新
              * Lighting3DDesc::viewPos 后重设一次，顶点缓冲无需重传。
              *
-             * desc 为 nullptr 时关闭光照（等价于全部 enabled = 0），
+             * desc 为 nullptr 时关闭光照：不再上传本 Session 的光照参数，
+             * 绑定中性光照（白色环境光、曝光 1、无方向光、无高光），
              * 此时网格以材质漫反射色平铺，用于「无光照预览」。
+             * 关闭光照的 Session 不会读到其他 Session 留下的光照参数。
              */
             RENDER_API void rxSessionSetLighting3D(SessionHandle session, const Lighting3DDesc* desc);
 

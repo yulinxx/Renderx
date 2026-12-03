@@ -133,7 +133,9 @@ for (;;) {
 ```
 
 约束：**一个 Surface 只能绑定一个 Session**；单窗口多视口（分屏）当前不支持，
-需要多个 Surface。完整示例见 `Examples/DataDrivenMultiWindow`。
+需要多个 Surface。**同一 Runtime 同时只允许一个活动帧**：多窗口用“逐窗口
+Begin→Submit→End”顺序循环，不能在一个 Session 的 Begin/End 之间去开另一个
+Session 的帧（`rxSessionBeginFrame` 会返回错误）。完整示例见 `Examples/DataDrivenMultiWindow`。
 
 ### 渲染流程
 
@@ -885,10 +887,10 @@ cmake --build Renderx/build --config Release --target RenderxExampleDataDrivenMu
 |------|------|
 | `rxSessionCreate` / `rxSessionDestroy` | 1 Session 绑 1 Surface；同一表面上的第二个 Session 会被拒绝 |
 | `rxSessionSetClearColor` / `rxSessionSetViewMatrix` | 清屏色与视图矩阵（列主序 4x4） |
-| `rxSessionSetLighting3D` | 3D 光照参数（三方向光 + 环境项，160 字节）。传 `nullptr` 关闭。每帧在 BeginFrame 内上传一次，与 Session 一对一——多窗口各有各的光照 |
+| `rxSessionSetLighting3D` | 3D 光照参数（三方向光 + 环境项，160 字节）。传 `nullptr` 关闭光照（绑定中性槽，网格材质色平铺）。每帧在 BeginFrame 内上传一次，与 Session 一对一——多窗口各有各的光照，关闭光照的窗口不会读到其他窗口的参数 |
 | `rxSessionBeginFrame` | 获取后备缓冲（GL 在此 makeCurrent）并开启 render pass。返回 `ErrorSurfaceOutOfDate` 时 resize 后重试本帧 |
 | `rxSessionAllocTransient` | 分配本帧顶点内存，只在 Begin/End 之间有效 |
-| `rxSessionSubmit` | 提交一批 `DrawCommand`；同一帧内可多次调用。DLL 按 `sortKey` 稳定排序后合批 |
+| `rxSessionSubmit` | 提交一批 `DrawCommand`；同一帧内可多次调用。DLL 按 `sortKey` 在本次包内稳定排序后合批（排序不跨提交/跨列表，跨提交按调用顺序） |
 | `rxSessionSubmitDrawList` | 提交保留式绘制列表（增量渲染的每帧入口）。剔除/排序/合批在 DLL 内完成。剔除判据是 2D：世界矩形 `(minX,minY,maxX,maxY)` |
 | `rxSessionSubmitDrawList3D` | 同上，但剔除判据是 3D：六平面视锥（`RxFrustum`，`a*x+b*y+c*z+d >= 0` 为内侧）。传 `nullptr` 关闭剔除 |
 | `rxSessionEndFrame` | 结束 render pass、提交命令、呈现 |

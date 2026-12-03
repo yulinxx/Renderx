@@ -451,19 +451,25 @@ namespace Render::RT::detail
          * 3D 光照参数的 UBO 与绑定组。
          *
          * 挂在 Runtime 而非 Session：Session 只持有 CPU 侧的 FrameUniforms 值，
-         * GPU 资源按设备共享一份，帧内由当前 Session 在 EndFrame 写入。
-         * 多窗口下两个 Session 不会同时处于「写 UBO → 提交」之间
-         * （sessionsInFrame 之外还有 RHI 帧的串行约束）。
+         * GPU 资源按设备共享一份。同一 Runtime 同时只允许一个活动帧
+         * （见 frameSession），因此「写 UBO → 录制 → 提交」始终串行。
          *
-         * UBO 按 kFrameUniformMaxFrames 帧轮转（缓冲大小 = 步长 × 帧数）：
-         * 本帧写第 N 槽时 GPU 可能还在读之前的槽。单缓冲直写在 Metal 的
-         * 3 帧 in flight 下就是 CPU 踩 GPU 正在读的内存——画面随机错光。
-         * 绑定组只建一次，绑定整个缓冲；每帧经 binding.offset 指向本帧槽。
-         * 懒创建：纯 2D 的进程不会为此付出任何 GPU 内存。
+         * 槽 0 永久保留给中性参数（白色环境光、曝光 1、无方向光），供关闭
+         * 光照的 Session 绑定；槽 1..kFrameUniformMaxFrames 按帧轮转。
+         * 轮转的理由：本帧写第 N 槽时 GPU 可能还在读之前的槽，单缓冲直写
+         * 在 Metal 的 3 帧 in flight 下就是 CPU 踩 GPU 正在读的内存——画面
+         * 随机错光。中性槽从不覆写，所以关闭光照的 Session 不会读到别的
+         * Session 留下的参数。
+         *
+         * 懒创建：第一次开帧时创建（纯 2D 进程只付 1.25KB，可忽略）。
          */
         RHI::BufferHandle lightingUbo{};
+        /// 当前帧的光照绑定组，uploadLighting3D 每帧重建并指向轮转槽
         RHI::BindGroupHandle lightingBindGroup{};
-        /// 本帧写入的 UBO 槽（0..kFrameUniformMaxFrames-1），在 uploadLighting3D 里轮转
+        /// 关闭光照时使用的固定绑定组（槽 0，中性参数）
+        RHI::BindGroupHandle neutralLightingBindGroup{};
+        /// 下一个要写入的轮转槽下标（0..kFrameUniformMaxFrames-1），
+        /// 实际 UBO 偏移为 (下标 + 1) * kFrameUniformStride
         uint32_t lightingFrameSlot = 0;
 
         /// materials[0] 保留为「无材质」
@@ -512,13 +518,19 @@ namespace Render::RT::detail
         std::unordered_map<FontBlobKey, std::weak_ptr<const std::vector<uint8_t>>, FontBlobKeyHash> fontBlobCache;
 
         /**
-         * 当前处于 BeginFrame/EndFrame 之间的 Session 数量。
+         * 当前处于 BeginFrame/EndFrame 之间的 Session（nullptr = 无活动帧）。
          *
-         * 瞬态环由整个 Runtime 共享，切段必须每帧只做一次。若按 Session 切，
-         * 第二个窗口开帧就会把第一个窗口本帧数据所在段翻掉，
-         * 表现为「某个窗口随机缺图元」——这类问题几乎无法从现象定位。
+         * 同一 Runtime 同时只允许一个活动帧。原因有二：
+         * 1. RHI 设备只有一套帧内状态（m_inFrame），交错开帧会被设备拒绝，
+         *    而且 RT 层会先 acquire 图像再被拒，交换链图像悬空；
+         * 2. 瞬态环由整个 Runtime 共享，切段只在帧边界做；多 Session 共享
+         *    同一段只有在「逐窗口 Begin→End 顺序提交」下才安全，而该模式
+         *    等价于每个 Session 开帧推进一段。
+         *
+         * 多窗口支持的是「一个 Runtime + N 个 Surface/Session，依次提交」，
+         * 不是「并行录制」。要并行录制需要 Runtime 级 Frame 对象（未实现）。
          */
-        uint32_t sessionsInFrame = 0;
+        Session* frameSession = nullptr;
 
         /// 线宽量化步长：把连续线宽收敛到有限的管线数量
         static constexpr float kLineWidthQuantum = 0.5f;
@@ -716,9 +728,10 @@ namespace Render::RT::detail
          * 逐 pass uniform（当前只有 3D 光照）。Session 级持久状态，
          * 与 clearColor 同一语义：设一次对后续所有帧生效。
          *
-         * lighting3DEnabled 为 false 时不上传本块，也不给 3D 管线绑定它——
-         * 于是「没设过光照」与「显式关闭光照」走同一条路径，不需要在
-         * 着色器里再判一次。
+         * lighting3DEnabled 为 false 时不上传本块，给 3D 管线绑定 Runtime
+         * 的中性光照槽（白色环境光、曝光 1、无方向光），3D 网格以材质漫反射
+         * 色平铺——「没设过光照」与「显式关闭光照」走同一条路径，
+         * 也不会继承其他 Session 最后一次上传的参数。
          */
         FrameUniforms frameUniforms{};
         bool lighting3DEnabled = false;

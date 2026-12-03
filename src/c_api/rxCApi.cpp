@@ -364,20 +364,22 @@ namespace Render
                     {
                         return;
                     }
+                    // 销毁契约：先销毁所有 Session，再销毁所有 Surface，最后销毁 Runtime。
+                    // 仍有子对象存活时拒绝销毁并保持 Runtime 存活：直接 delete 会绕过
+                    // Session::destroy（漏掉自动离屏深度纹理、破坏帧配对），并留下
+                    // 宿主手里的野句柄。拒绝而不是强拆，让宿主补上缺失的销毁再重试。
+                    if (!runtime->sessions.empty() || !runtime->surfaces.empty())
+                    {
+                        runtime->log.error(
+                            "[rt] rxRuntimeDestroy: refused, %zu session(s) and %zu surface(s) still alive; "
+                            "destroy Sessions first (rxSessionDestroy), then Surfaces (rxSurfaceDestroy), "
+                            "then rxRuntimeDestroy",
+                            runtime->sessions.size(),
+                            runtime->surfaces.size());
+                        return;
+                    }
                     // 先摘登记，再销毁：destroy 过程中若有回调重入，句柄已判为无效
                     unregisterRuntime(runtime);
-
-                    // Runtime::destroy 会 delete 尚未销毁的 Session，这些 Session
-                    // 的句柄必须同时失效，否则宿主后续用旧句柄调用就会解引用野指针。
-                    {
-                        HandleRegistry& registry = HandleRegistry::instance();
-                        std::lock_guard<std::mutex> guard(registry.mutex);
-                        for (Session* session : runtime->sessions)
-                        {
-                            registry.sessions.erase(session);
-                        }
-                    }
-
                     runtime->destroy();
                     delete runtime;
                 });

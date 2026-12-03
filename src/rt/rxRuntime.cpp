@@ -609,40 +609,23 @@ namespace Render::RT::detail
 
     void Runtime::destroy()
     {
-        // 顺序很重要：Session 引用 Surface，Surface 引用设备。
-        for (Session* session : sessions)
-        {
-            if (session)
-            {
-                session->surface = nullptr;  // 避免 destroy 时回访已销毁的表面
-                delete session;
-            }
-        }
-        if (!sessions.empty())
-        {
-            log.error(
-                "[rt] Runtime destroyed with %zu sessions still alive (host lifecycle error)",  // Runtime 销毁时仍有
-                                                                                                // Session 未销毁
-                sessions.size());
-        }
-        sessions.clear();
-
-        if (!surfaces.empty())
+        // 销毁契约：必须先销毁所有 Session，再销毁所有 Surface，最后销毁
+        // Runtime。顺序很重要：Session 引用 Surface，Surface 引用设备。
+        //
+        // 仍有子对象存活时拒绝销毁，保持 Runtime 可用：直接 delete 会绕过
+        // Session::destroy（漏掉自动深度纹理、破坏进行中的帧配对），并留下
+        // 宿主手里的野句柄。拒绝而不是强拆，让宿主能补上缺失的销毁再重试。
+        // （C API 入口 rxRuntimeDestroy 会在调用这里之前做同样的检查；
+        // 这里是内部防御，防止直接调 destroy()。）
+        if (!sessions.empty() || !surfaces.empty())
         {
             log.error(
-                "[rt] Runtime destroyed with %zu surfaces still alive (host lifecycle error)",  // Runtime 销毁时仍有
-                                                                                                // Surface 未销毁
+                "[rt] Runtime::destroy: refused, %zu session(s) and %zu surface(s) still alive; "
+                "destroy Sessions first, then Surfaces, then the Runtime",
+                sessions.size(),
                 surfaces.size());
+            return;
         }
-        for (Surface* surface : surfaces)
-        {
-            if (surface && device && surface->rhi)
-            {
-                device->destroySurface(surface->rhi);
-            }
-            delete surface;
-        }
-        surfaces.clear();
 
         // 绘制列表先拆：它引用几何仓里的块，反过来则不引用。
         for (DrawList* list : drawLists)
@@ -686,6 +669,11 @@ namespace Render::RT::detail
             {
                 device->destroyBindGroup(lightingBindGroup);
                 lightingBindGroup = {};
+            }
+            if (neutralLightingBindGroup.valid())
+            {
+                device->destroyBindGroup(neutralLightingBindGroup);
+                neutralLightingBindGroup = {};
             }
             if (lightingUbo.valid())
             {
@@ -1478,7 +1466,7 @@ namespace Render::RT::detail
 
     bool Runtime::ensureLighting3DResources()
     {
-        if (lightingBindGroup.valid())
+        if (lightingUbo.valid() && neutralLightingBindGroup.valid())
         {
             return true;
         }
@@ -1490,10 +1478,11 @@ namespace Render::RT::detail
         if (!lightingUbo.valid())
         {
             RHI::BufferDesc bufferDesc{};
-            // 帧轮转：槽位 × 帧数。本帧写第 N 槽时 GPU 可能还在读
-            // 之前的槽——单缓冲直写在 Metal 的 3 帧 in flight 下
-            // 会踩到 GPU 正在读的内存（§4.10）。
-            bufferDesc.size = static_cast<uint64_t>(kFrameUniformStride) * kFrameUniformMaxFrames;
+            // 槽 0 保留给中性光照；槽 1..kFrameUniformMaxFrames 帧轮转。
+            // 轮转的理由：本帧写第 N 槽时 GPU 可能还在读之前的槽——
+            // 单缓冲直写在 Metal 的 3 帧 in flight 下会踩到 GPU 正在读的
+            // 内存（§4.10）。
+            bufferDesc.size = static_cast<uint64_t>(kFrameUniformStride) * (kFrameUniformMaxFrames + 1);
             bufferDesc.usage = RHI::BufferUsage::Uniform | RHI::BufferUsage::TransferDst;
             // 每帧最多写一次 160 字节，用 writeBuffer 即可，不需要持久映射
             bufferDesc.access = RHI::MemoryAccess::GpuOnly;
@@ -1501,29 +1490,50 @@ namespace Render::RT::detail
             lightingUbo = device->createBuffer(bufferDesc);
             if (!lightingUbo.valid())
             {
-                log.error(
-                    "[rt] 3D lighting UBO creation failed (%u bytes)", kFrameUniformStride * kFrameUniformMaxFrames);
+                log.error("[rt] 3D lighting UBO creation failed (%u bytes)",
+                    kFrameUniformStride * (kFrameUniformMaxFrames + 1));
                 return false;
+            }
+
+            // 中性光照：白色环境光、强度 1、曝光 1、无方向光、无高光。
+            // 配合着色器里「环境项 × 材质 ambient」，3D 网格以材质漫反射色
+            // 平铺（bindCommandState 在关闭光照时把 ambient 设为漫反射色）。
+            FrameUniforms neutral{};
+            neutral.lighting.ambientColor[0] = 1.0f;
+            neutral.lighting.ambientColor[1] = 1.0f;
+            neutral.lighting.ambientColor[2] = 1.0f;
+            neutral.lighting.ambientEnabled = 1;
+            neutral.lighting.ambientIntensity = 1.0f;
+            neutral.lighting.specularEnabled = 0;
+            neutral.lighting.specularIntensity = 1.0f;
+            neutral.lighting.minBrightness = 0.0f;
+            neutral.lighting.exposure = 1.0f;
+            neutral.lighting.shininess = 32.0f;  // 与网格材质默认值一致：倍率 1
+            if (device->writeBuffer(lightingUbo, 0, &neutral, kFrameUniformBytes) != RHI::RhiResult::Ok)
+            {
+                log.warn("[rt] 3D neutral lighting upload failed; disabled-lighting output may be undefined");
             }
         }
 
-        RHI::BufferBinding binding{};
-        binding.set = 0;
-        binding.binding = kFrameUniformBinding;
-        binding.buffer = lightingUbo;
-        // 绑定整个轮转缓冲；每帧经 bindBindGroup 的动态 offset 定位本帧槽
-        binding.offset = 0;
-        binding.size = static_cast<uint64_t>(kFrameUniformStride) * kFrameUniformMaxFrames;
-
-        RHI::BindGroupDesc groupDesc{};
-        groupDesc.buffers = &binding;
-        groupDesc.bufferCount = 1;
-        groupDesc.debugName = "RxLighting3DBindGroup";
-        lightingBindGroup = device->createBindGroup(groupDesc);
-        if (!lightingBindGroup.valid())
+        if (!neutralLightingBindGroup.valid())
         {
-            log.error("[rt] 3D lighting bind group creation failed");
-            return false;
+            RHI::BufferBinding neutralBinding{};
+            neutralBinding.set = 0;
+            neutralBinding.binding = kFrameUniformBinding;
+            neutralBinding.buffer = lightingUbo;
+            neutralBinding.offset = 0;  // 槽 0：中性光照，永不覆写
+            neutralBinding.size = kFrameUniformBytes;
+
+            RHI::BindGroupDesc neutralGroupDesc{};
+            neutralGroupDesc.buffers = &neutralBinding;
+            neutralGroupDesc.bufferCount = 1;
+            neutralGroupDesc.debugName = "RxLighting3DNeutral";
+            neutralLightingBindGroup = device->createBindGroup(neutralGroupDesc);
+            if (!neutralLightingBindGroup.valid())
+            {
+                log.error("[rt] 3D neutral lighting bind group creation failed");
+                return false;
+            }
         }
 
         log.info("[rt] 3D lighting uniforms ready: %u bytes at (set=0, binding=%u)",
@@ -1540,9 +1550,12 @@ namespace Render::RT::detail
         }
         // 帧槽轮转：本帧写第 N 槽，GPU 可能还在读之前的槽——这正是
         // 轮转的目的（§4.10 单缓冲直写会踩 GPU 正在读的内存）。
-        // 槽推进以 Runtime 的帧为粒度（sessionsInFrame==0 → 新 RHI 帧）。
-        lightingFrameSlot = (lightingFrameSlot + 1) % kFrameUniformMaxFrames;
-        const uint64_t slotOffset = static_cast<uint64_t>(lightingFrameSlot) * kFrameUniformStride;
+        // 槽 0 保留给中性光照；轮转槽为 1..kFrameUniformMaxFrames。
+        // 槽推进以 Runtime 的帧为粒度（同一 Runtime 同时只有一个活动帧，
+        // 见 frameSession）。
+        const uint32_t slot = lightingFrameSlot % kFrameUniformMaxFrames;
+        lightingFrameSlot = (slot + 1) % kFrameUniformMaxFrames;
+        const uint64_t slotOffset = static_cast<uint64_t>(slot + 1) * kFrameUniformStride;
         // 失败只记日志：丢一帧光照参数导致的是「画面偏暗」，
         // 而中断整帧提交会让窗口闪黑，后者更糟。
         if (device->writeBuffer(lightingUbo, slotOffset, &uniforms, kFrameUniformBytes) != RHI::RhiResult::Ok)

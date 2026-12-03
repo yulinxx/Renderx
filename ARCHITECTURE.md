@@ -113,7 +113,7 @@ Session → Surface → Runtime
 ```
 
 - `rxSurfaceDestroy` 在 Surface 仍绑定 Session 时会拒绝销毁并记录错误。
-- `rxRuntimeDestroy` 在仍有 Session/Surface 时会拒绝销毁并记录错误。
+- `rxRuntimeDestroy` 在仍有 Session/Surface 时会**拒绝销毁并保持 Runtime 存活**：记录错误后返回，宿主可补上缺失的销毁再重试。不会绕过 `Session::destroy` 强拆、不会作废宿主手里的句柄。销毁顺序固定为 `Session → Surface → Runtime`。
 - `GeometryStore` / `DrawList` / `Font` 属于 Runtime，销毁 Runtime 前应显式销毁；示例中的 `Context` 展示了推荐顺序。
 
 ### 3.3 共享与隔离
@@ -123,8 +123,8 @@ Session → Surface → Runtime
 | 设备、管线、材质 | Runtime | 共享 |
 | 缓冲、纹理、字体图集 | Runtime | 共享 |
 | `GeometryStore`、`DrawList` | Runtime | 共享；同一列表可被多个 Session 提交 |
-| 瞬态环 | Runtime | 共享；每 Runtime 每帧只切一次段 |
-| 光照 UBO | Runtime | 共享 GPU 资源；每个 Session 有自己的 CPU 参数，开帧时上传 |
+| 瞬态环 | Runtime | 共享；每个 Session 开帧推进一段（同一 Runtime 同时只有一个活动帧） |
+| 光照 UBO | Runtime | 共享 GPU 资源；每个 Session 有自己的 CPU 参数，开帧时上传；关闭光照的 Session 绑定中性槽（白色环境光、曝光 1、无方向光），不会读到其他 Session 留下的参数 |
 | 相机、清屏色、离屏目标 | Session | 隔离 |
 | 交换链、尺寸、深度附件 | Surface | 隔离 |
 
@@ -138,7 +138,7 @@ Session → Surface → Runtime
 |------|------|----------|----------|
 | 瞬态 | `rxSessionAllocTransient` + `rxSessionSubmit` | 每帧都变：预览线、橡皮筋、覆盖层 | 仅本帧 |
 | 常驻 + 增量 | `GeometryStore` + `DrawList` + `rxSessionSubmitDrawList` | 帧间基本不变：文档几何、场景主体 | 跨帧，只更新变化块/槽位 |
-| 离屏 | `rxTextureCreateRenderTarget` + `rxSessionSetRenderTarget` + `rxSessionReadPixelsFromTexture` | 截图、导出、高分辨率 3D | 由 Session 持有 |
+| 离屏 | `rxTextureCreateRenderTarget` + `rxSessionSetRenderTarget` + `rxSessionReadPixelsFromTexture` | 截图、导出、高分辨率 3D | 离屏颜色纹理由调用方创建/销毁；Session 只在未提供深度时自动创建离屏深度纹理（自动深度归 Session，销毁时释放） |
 
 同一帧可以混用：先提交常驻 `DrawList`，再用 `rxSessionSubmit` 提交瞬态覆盖层。两条路径各自排序。
 
@@ -154,7 +154,7 @@ Session → Surface → Runtime
 | `topology` | 点/线/三角形等 | 与管线状态一起决定合批 |
 | `space` | `World` / `Screen` / `WorldPinned` | 顶点着色器据此选择变换 |
 | `vertexFormat` | `P3C3` / `P3C4` / `P3T2C4` / `P3N3` 等 | 决定步长与可用管线 |
-| `sortKey` | 全局排序键 | 用 `rxMakeSortKey(layer, transparent, depth, seq)` 构造 |
+| `sortKey` | 列表/包内全局排序键 | 用 `rxMakeSortKey(layer, transparent, depth, seq)` 构造；排序只在单个 `DrawPacket` / `DrawList` 内，跨提交/跨列表按调用顺序，跨 Session 按 `rxSession*` 调用顺序 |
 | `pipelineIndex` | 显式管线；0 表示按默认规则选 | 自定义管线才需要 |
 | `materialIndex` | 材质槽；0 表示无材质 | 线宽/颜色等可来自材质 |
 | `userData` | 透传字段 | DLL 不解释 |
@@ -193,11 +193,11 @@ rxDrawListClear()                      → 清空但保留容量
 rxSessionSubmitDrawList(list, bounds)  → 刷几何脏区 → 剔除 → 按需排序 → 合批 → 绘制
 ```
 
-- `slot` 由调用方分配，通常与业务图元 ID 一一对应；槽号可以稀疏。
+- `slot` 由调用方分配，通常与业务图元 ID 一一对应；槽号应尽量紧凑（0..N-1）。内部按稠密 `std::vector` 存储，**内存是 O(最大槽号)**，上限 `1 << 24`；稀疏高位槽会按最大槽号线性分配。
 - `aabb` 是世界空间 `(minX, minY, maxX, maxY)`；传 `nullptr` 表示永不剔除。
 - 3D 用 `rxDrawListUpsert3D` + `rxSessionSubmitDrawList3D(frustum)`，包围盒契约是 `RxAabb3` + 六平面视锥。
 - 只改 AABB 或顶点范围不会触发重排；只有 `sortKey` 变化或新增条目才重排。
-- 同一个 `DrawList` 可以被多个 Session 提交；每次提交的剔除结果和统计是独立的。
+- 同一个 `DrawList` 可以被多个 Session 提交；每次提交的剔除结果独立计算，但 `DrawListStats` 只保留最后一次提交的快照——多 Session 共享列表时读取时机会覆盖。
 
 ### 5.3 一帧内的顺序
 
@@ -205,7 +205,7 @@ rxSessionSubmitDrawList(list, bounds)  → 刷几何脏区 → 剔除 → 按需
 rxSessionBeginFrame
   ├─ acquireNextImage（GL 在此 makeCurrent）
   ├─ device->beginFrame
-  ├─ transient.beginFrame（每 Runtime 每帧只切一次）
+  ├─ transient.beginFrame（每个 Session 开帧推进一段；同一 Runtime 同时只有一个活动帧）
   └─ beginRenderPass（clear）
 rxSessionSubmitDrawList
   ├─ transient.flush
@@ -267,7 +267,7 @@ for each window:
     rxSessionEndFrame(session)
 ```
 
-瞬态环由 Runtime 共享。`sessionsInFrame` 保证每 Runtime 每帧只切一次段：第一个 Session 开帧时切段，后续 Session 复用同一段。若每个 Session 都切，第二个窗口会把第一个窗口本帧的顶点数据翻掉，表现为随机缺图元。
+瞬态环由 Runtime 共享，但**同一 Runtime 同时只允许一个活动帧**：`rxSessionBeginFrame` 在已有 Session 处于 Begin/End 之间时返回错误，交错开两个窗口会被 RT 层在任何 `acquireNextImage` 之前拦下。多窗口的正确形态是顺序循环（上面 for each window），而不是并行录制。在这个约束下，每个 Session 开帧都会推进一段瞬态环；环深度需要覆盖多窗口顺序提交时的在途帧数。要支持真正的并行多窗口需引入 Runtime 级 Frame 对象（当前未实现）。
 
 ### 6.3 后端差异
 
@@ -297,7 +297,7 @@ for each window:
 RuntimeDesc rd = {0};
 rd.abiVersion = RENDERX_ABI_VERSION;   // 必填
 rd.backend = Backend::OpenGL;          // 或 Metal / Null / Auto
-rd.transientBufferBytes = 64ull << 20; // 0 = 默认 64MB
+rd.transientBufferBytes = 64ull << 20; // 0 = 默认 32MB
 rd.logCallback = &onLog;               // 可选；DLL 不依赖日志库
 RuntimeHandle runtime = rxRuntimeCreate(&rd);
 

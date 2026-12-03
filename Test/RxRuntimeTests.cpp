@@ -762,6 +762,35 @@ TEST_F(RxSessionFixture, SecondSessionOnSameSurfaceIsRejected)
     EXPECT_FALSE(sink.errors.empty());
 }
 
+TEST_F(RxSessionFixture, RuntimeDestroyRefusedWhileChildrenAlive)
+{
+    // 销毁契约：先销毁 Session，再销毁 Surface，最后销毁 Runtime。
+    // 仍有子对象存活时 rxRuntimeDestroy 拒绝销毁并保持 Runtime 存活，
+    // 不绕过 Session::destroy 强拆，不作废宿主手里的句柄。
+    sink.errors.clear();
+    rxRuntimeDestroy(runtime);
+    EXPECT_FALSE(sink.errors.empty());
+    // Runtime 仍然可用：子对象仍然有效
+    EXPECT_EQ(rxSessionBeginFrame(session), RxResult::Ok);
+    EXPECT_EQ(rxSessionEndFrame(session), RxResult::Ok);
+    EXPECT_EQ(rxSurfaceResize(runtime, surface, 1024, 768), RxResult::Ok);
+
+    // 销毁 Session 后仍有 Surface，继续拒绝
+    rxSessionDestroy(session);
+    sink.errors.clear();
+    rxRuntimeDestroy(runtime);
+    EXPECT_FALSE(sink.errors.empty());
+
+    // 销毁 Surface 后可以正常销毁 Runtime；随后 TearDown 不应重复销毁
+    rxSurfaceDestroy(runtime, surface);
+    rxRuntimeDestroy(runtime);
+
+    // 告知 TearDown 这些句柄已失效
+    session = SessionHandle::Invalid;
+    surface = SurfaceHandle::Invalid;
+    runtime = RuntimeHandle::Invalid;
+}
+
 TEST_F(RxSessionFixture, SurfaceWithBoundSessionCannotBeDestroyed)
 {
     sink.errors.clear();
@@ -795,6 +824,34 @@ TEST_F(RxSessionFixture, FrameMustBePaired)
     EXPECT_NE(rxSessionBeginFrame(session), RxResult::Ok) << "BeginFrame repeated within the same frame";
     EXPECT_FALSE(sink.errors.empty());
     EXPECT_EQ(rxSessionEndFrame(session), RxResult::Ok);
+}
+
+TEST_F(RxSessionFixture, InterleavedSessionsCannotBeginFrame)
+{
+    // 同一 Runtime 同时只允许一个活动帧。交错开帧必须在任何 acquire 之前被拦下，
+    // 否则第二个 Session 会先拿到交换链图像再被设备层拒绝，图像悬空。
+    const SurfaceDesc surfaceDesc = makeSurfaceDesc(320, 240);
+    const SurfaceHandle surfaceB = rxSurfaceCreate(runtime, &surfaceDesc);
+    ASSERT_TRUE(rxValid(surfaceB));
+
+    SessionDesc sessionDesc{};
+    sessionDesc.runtime = runtime;
+    sessionDesc.surface = surfaceB;
+    sessionDesc.clearColor[3] = 1.0f;
+    const SessionHandle sessionB = rxSessionCreate(&sessionDesc);
+    ASSERT_TRUE(rxValid(sessionB));
+
+    ASSERT_EQ(rxSessionBeginFrame(session), RxResult::Ok);
+    sink.errors.clear();
+    EXPECT_NE(rxSessionBeginFrame(sessionB), RxResult::Ok) << "Interleaved BeginFrame must be rejected";
+    EXPECT_FALSE(sink.errors.empty());
+    // 第一个 Session 不受影响，能正常收尾；第二个 Session 随后可单独开帧
+    EXPECT_EQ(rxSessionEndFrame(session), RxResult::Ok);
+    EXPECT_EQ(rxSessionBeginFrame(sessionB), RxResult::Ok);
+    EXPECT_EQ(rxSessionEndFrame(sessionB), RxResult::Ok);
+
+    rxSessionDestroy(sessionB);
+    rxSurfaceDestroy(runtime, surfaceB);
 }
 
 TEST_F(RxSessionFixture, GpuFrameTimeIsQueryableAndZeroOnNullBackend)
@@ -2299,6 +2356,46 @@ TEST_F(RxIncrementalFixture, BeginFrameUploadsLighting3DBeforeAnyMeshDraw)
     {
         EXPECT_EQ(warning.find("lighting uniforms are unavailable"), std::string::npos)
             << "The lighting UBO must already be bound in BeginFrame: " << warning;
+    }
+    EXPECT_TRUE(sink.errors.empty());
+
+    EXPECT_EQ(rxSessionEndFrame(session), RxResult::Ok);
+    rxBufferDestroy(runtime, buffer);
+}
+
+TEST_F(RxIncrementalFixture, LightingDisabledBindsNeutralSlotNotStaleUniforms)
+{
+    // P0-2：关闭光照的 3D 网格必须绑定合法的中性光照槽，而不是留空
+    // （非法绑定 / 未定义数据）或继承上一个 Session 留下的 UBO。
+    const BufferHandle buffer = makeVertexBuffer(runtime, 4096);
+    ASSERT_TRUE(rxValid(buffer));
+
+    // 显式关闭光照；不调用 rxSessionSetLighting3D 的会话走同一条路径
+    rxSessionSetLighting3D(session, nullptr);
+
+    ASSERT_EQ(rxSessionBeginFrame(session), RxResult::Ok);
+    sink.warnings.clear();
+    sink.errors.clear();
+
+    DrawCommand command{};
+    command.vertexBuffer = buffer;
+    command.vertexCount = 3;
+    command.topology = PrimitiveTopology::Triangles;
+    command.space = RenderSpace::World;
+    command.vertexFormat = VertexFormat::P3N3;
+    command.indexType = IndexType::None;
+    command.pipelineIndex = rxPipelineGetDefault(runtime, DefaultPipeline::Mesh3D);
+    ASSERT_NE(command.pipelineIndex, 0);
+
+    DrawPacket packet{};
+    packet.commands = &command;
+    packet.commandCount = 1;
+    ASSERT_EQ(rxSessionSubmit(session, &packet), RxResult::Ok);
+
+    for (const std::string& warning : sink.warnings)
+    {
+        EXPECT_EQ(warning.find("lighting uniforms are unavailable"), std::string::npos)
+            << "Disabled lighting must bind a neutral slot, not leave it unbound: " << warning;
     }
     EXPECT_TRUE(sink.errors.empty());
 

@@ -6,7 +6,7 @@
  *
  *   beginFrame  → Surface::acquireNextImage（GL 后端在此 makeCurrent）
  *                 → device->beginFrame 取命令记录器
- *                 → 瞬态环切段（每 Runtime 每帧只切一次，见 sessionsInFrame）
+ *                 → 瞬态环切段（同一 Runtime 同时只允许一个活动帧）
  *                 → beginRenderPass（clear 在此一次性给定）
  *   submit      → 瞬态刷写 → 按 sortKey 稳定排序 → 逐条绑定并绘制
  *   endFrame    → endRenderPass → device->submitFrame → Surface::present
@@ -208,8 +208,11 @@ namespace Render::RT::detail
     {
         if (!desc)
         {
-            // 关闭光照：不再上传 FrameUniforms，也不给 3D 管线绑定它。
-            // 着色器侧因此不需要「光照是否存在」的分支——网格以材质漫反射色平铺。
+            // 关闭光照：不再上传本 Session 的 FrameUniforms，给 3D 管线绑定
+            // Runtime 的中性光照槽——白色环境光 + 曝光 1 + 无方向光，
+            // 网格以材质漫反射色平铺。这里不能「不绑」：管线声明了
+            // (set=0, binding=1)，空绑定在 Metal/GL 都是非法的，而且空出来的
+            // 槽会沿用上一个 Session 留下的 UBO（跨窗口光照泄漏）。
             lighting3DEnabled = false;
             frameUniforms.lighting = Lighting3DDesc{};
             return;
@@ -229,6 +232,17 @@ namespace Render::RT::detail
         if (inFrame)
         {
             runtime->log.error("[rt] rxSessionBeginFrame: previous frame not ended");
+            return RxResult::ErrorUnknown;
+        }
+        // 同一 Runtime 同时只允许一个活动帧。在任何 acquire 之前拦截交错开帧：
+        // 否则第二个 Session 会先拿到交换链图像，再被设备层（m_inFrame）拒绝，
+        // 那张图像既不提交也不 present，交换链配对被破坏。
+        if (runtime->frameSession != nullptr)
+        {
+            runtime->log.error(
+                "[rt] rxSessionBeginFrame: Runtime already has an active frame; "
+                "call rxSessionEndFrame on the current Session first. "
+                "Multiple windows use one Runtime with N Surfaces rendered in sequence, not interleaved");
             return RxResult::ErrorUnknown;
         }
         // 离屏渲染不需要 acquireNextImage（无交换链）
@@ -266,6 +280,7 @@ namespace Render::RT::detail
                     "[rt] rxSessionBeginFrame: offscreen target has zero extent, depth attachment skipped");
             }
         }
+        bool acquiredSwapchainImage = false;
         if (!isOffscreen)
         {
             // GL 后端在 acquireNextImage 内部完成 makeCurrent，宿主不需要也不应该自己做。
@@ -281,6 +296,7 @@ namespace Render::RT::detail
                 }
                 return toRxResult(acquired);
             }
+            acquiredSwapchainImage = true;
         }
 
         cmd = runtime->device->beginFrame(surface->rhi);
@@ -288,17 +304,20 @@ namespace Render::RT::detail
         {
             runtime->log.error(
                 "[rt] rxSessionBeginFrame: device did not return command recorder");
+            // 已经 acquire 到的交换链图像不能就这么丢：没提交也没 present，
+            // 下一次 acquire 会错位。设备没能开帧时至少把图像归还给交换链。
+            if (acquiredSwapchainImage && surface && surface->rhi)
+            {
+                const RHI::RhiResult presented = surface->rhi->present();
+                if (presented != RHI::RhiResult::Ok)
+                {
+                    runtime->log.error("[rt] rxSessionBeginFrame: failed to present acquired image after "
+                                       "beginFrame failure (%s)",
+                        RHI::resultName(presented));
+                }
+            }
             return RxResult::ErrorDeviceLost;
         }
-
-        // 瞬态环按 Runtime 计数切段，而不是按 Session：多窗口共享同一个环，
-        // 若每个 Session 都切一次，第二个窗口开帧就会把第一个窗口本帧的
-        // 顶点数据所在段翻掉，表现为「某个窗口随机缺图元」。
-        if (runtime->sessionsInFrame == 0)
-        {
-            runtime->transient.beginFrame();
-        }
-        runtime->sessionsInFrame += 1;
 
         // 窗口尺寸以 Surface 的实际交换链尺寸为准：宿主可能漏调 rxSurfaceResize。
         // 离屏渲染时用 offscreenWidth/Height。
@@ -315,12 +334,17 @@ namespace Render::RT::detail
         // 光照 UBO 由整个 Runtime 共享，多窗口下每个 Session 的参数不同，
         // 按脏标记跳过会让第二个窗口沿用第一个窗口的光照。
         //
-        // 这里也是 ensureLighting3DResources 的唯一触发点：绑定组不存在时
-        // recordCommands 会跳过绑定，3D 网格读到全零 UBO（无光、曝光 0）后
-        // 一律渲染成黑色 —— 在深色背景上就是「模型看不见」。
+        // 关闭光照的 Session 不上传自己的参数，但必须确保中性光照绑定组存在：
+        // 管线声明了 (set=0, binding=1)，空绑定是非法的，而且未占用的槽
+        // 会沿用上一个 Session 留下的 UBO。中性槽的创建与上传都在此处完成，
+        // 不在 render pass 内做缓冲拷贝。
         if (lighting3DEnabled)
         {
             runtime->uploadLighting3D(frameUniforms);
+        }
+        else
+        {
+            runtime->ensureLighting3DResources();
         }
 
         RHI::RenderPassBeginDesc pass{};
@@ -371,10 +395,27 @@ namespace Render::RT::detail
                 RHI::resultName(began));
             // 设备帧已经开了，必须配对提交，否则后续所有帧都会被判为未配对。
             runtime->device->submitFrame();
-            runtime->sessionsInFrame -= 1;
+            // 已 acquire 的交换链图像同样不能悬空：没有 render pass，
+            // 但 present 是归还图像的唯一路径，跳过会破坏 acquire/present 配对。
+            if (acquiredSwapchainImage && surface && surface->rhi)
+            {
+                const RHI::RhiResult presented = surface->rhi->present();
+                if (presented != RHI::RhiResult::Ok)
+                {
+                    runtime->log.error("[rt] rxSessionBeginFrame: failed to present acquired image after "
+                                       "beginRenderPass failure (%s)",
+                        RHI::resultName(presented));
+                }
+            }
             cmd = nullptr;
             return toRxResult(began);
         }
+
+        // 瞬态环按 Runtime 计数切段，而不是按 Session。同一 Runtime 同时
+        // 只允许一个活动帧，因此每个 Session 开帧都会推进一段；环深度
+        // 需要覆盖多窗口顺序提交时的在途帧数。切段发生在 beginRenderPass
+        // 成功之后；绕回段 0 时的 waitIdle 策略见 TransientRing::beginFrame。
+        runtime->transient.beginFrame();
 
         RHI::Viewport viewport{};
         viewport.width = static_cast<float>(extent.width);
@@ -385,6 +426,7 @@ namespace Render::RT::detail
         drawSequence = 0;
 
         inFrame = true;
+        runtime->frameSession = this;
         return RxResult::Ok;
     }
 
@@ -524,11 +566,17 @@ namespace Render::RT::detail
 
         // 3D 管线的光照绑定组：只有声明了 FrameUniforms 块的管线才绑，
         // 否则 GL 后端会对每条 2D 命令 warn 一次「未声明 binding 1」。
+        // 必须绑一个合法的绑定组——空绑定是非法的。光照开启用本帧轮转槽，
+        // 关闭则用 Runtime 的中性槽（白色环境光、曝光 1、无方向光），
+        // 不会继承其他 Session 留下的参数，也不会读未定义数据。
         if (!cache.boundLighting && runtime->pipelineNeedsLighting3D(pipelineIndex))
         {
-            if (runtime->lightingBindGroup.valid())
+            const RHI::BindGroupHandle lightingGroup =
+                (lighting3DEnabled && runtime->lightingBindGroup.valid()) ? runtime->lightingBindGroup
+                                                                          : runtime->neutralLightingBindGroup;
+            if (lightingGroup.valid())
             {
-                cmd->bindBindGroup(0, runtime->lightingBindGroup);
+                cmd->bindBindGroup(0, lightingGroup);
                 cache.boundLighting = true;
             }
             else
@@ -555,6 +603,13 @@ namespace Render::RT::detail
             std::memcpy(push.matAmbient, defaults.matAmbient, sizeof(push.matAmbient));
             std::memcpy(push.matSpecular, defaults.matSpecular, sizeof(push.matSpecular));
             push.matShininess = defaults.matShininess;
+        }
+        // 关闭光照时着色器只走环境项（中性槽白色环境光 + 曝光 1）。
+        // 把环境色替换成漫反射色，使「无光照预览」呈现为材质本色平铺，
+        // 而不是只读材质 ambient（常为 0 → 纯黑）。2D 管线不读这一段。
+        if (!lighting3DEnabled)
+        {
+            std::memcpy(push.matAmbient, push.matDiffuse, sizeof(push.matAmbient));
         }
         if (!cache.pushedValid || std::memcmp(&cache.pushed, &push, sizeof(push)) != 0)
         {
@@ -876,9 +931,9 @@ namespace Render::RT::detail
         inFrame = false;
         cmd = nullptr;
         frameId += 1;
-        if (runtime->sessionsInFrame > 0)
+        if (runtime->frameSession == this)
         {
-            runtime->sessionsInFrame -= 1;
+            runtime->frameSession = nullptr;
         }
 
         if (submitted != RHI::RhiResult::Ok)
