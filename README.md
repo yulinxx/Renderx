@@ -2,7 +2,7 @@
 
 面向 CAD 的 2D/3D 渲染 DLL。三条硬性目标：**跨平台**、**多窗口**、**零业务耦合**。
 
-> **当前状态（2026-11-11）**
+> **当前状态（2026-12-03）**
 >
 > - **公共 ABI**：`include/render/renderx.h` 是唯一公共头（64 个 `rx*` 导出，
 >   零 STL 跨界、全 POD、全 `static_assert` 锁尺寸、无 `bool`、句柄为
@@ -13,7 +13,7 @@
 >   `RhiResult` 错误码）。**已实现后端：Null + OpenGL + Metal（仅 Apple 平台，`src/rhi/metal/`）**。
 >   Vulkan 与「非 Apple 平台的 Metal」的 `createDevice` 明确返回 `nullptr` 并报错，
 >   **不静默回退到 Null**——回退的表现是画面全黑而调用方拿不到任何错误。
-> - **RT 层**：Runtime（1 设备 + 共享资源）/ Surface（N 窗口）/ Session（N 视口）
+> - **RT 层**：Runtime（1 设备 + 共享资源）/ Surface（N 窗口）/ Session（每个窗口一个视口）
 >   已切到 `renderx.h`。多窗口共享 GPU 资源，不再是「多窗口 = 多设备」。
 > - **增量渲染**：`GeometryStore`（顶点常驻显存，只重写变化的块）+
 >   `DrawList`（命令由 DLL 持有，只 upsert 变化的槽位）。
@@ -21,7 +21,8 @@
 > - **Shader**：构建期编入二进制，运行期零文件 IO。
 > - **零业务耦合**：Renderx 目录下已无任何 `Log/AprLogger.h` 引用；
 >   `otool -L` / `ldd` 结果只有 OpenGL + libc++ + libSystem，**零第一方依赖**。
-> - **测试**：`RenderxTests` 34/34、`RenderxGLTests` 83/83，构建零警告。
+> - **测试**：Windows / Release 下 `RenderxTests` 40/40、`RenderxGLTests` 115/115；
+>   `RenderxMetalTests` 需在 Apple 平台运行。
 >
 > **已知缺口**
 >
@@ -33,6 +34,33 @@
 >   两侧各用各的判据。GPU 侧的 indirect culling 仍未做。
 >
 > 完整目标设计与决策依据见 `Docs/03-渲染主链/新渲染架构.md`.
+
+## 框架分层与目录
+
+Renderx 按「公共 ABI → RT → RHI → 后端」分层，依赖方向单向：
+
+```text
+宿主 / RenderBridge
+  └─ include/render/renderx.h        唯一公共 ABI（POD、零 STL）
+       └─ src/rt                    Runtime / Surface / Session / 增量 / 字体
+            └─ src/rhi              IGpuDevice / ISurface / ICommandList
+                 └─ Null / OpenGL / Metal
+```
+
+| 目录 | 职责 |
+|------|------|
+| `include/render/` | 唯一公共头 `renderx.h`；修改即改 ABI，必须同步 `RENDERX_ABI_VERSION` |
+| `src/c_api/` | C ABI 导出、参数校验、句柄解析；不含渲染逻辑 |
+| `src/rt/` | Runtime / Surface / Session、`GeometryStore`、`DrawList`、字体 |
+| `src/rhi/` | 后端中立接口与 Null / OpenGL / Metal 实现 |
+| `src/platform/` | GL 函数加载等平台胶水 |
+| `src/core/` | `Arena` / `SlotMap` / `Mat4` 等纯数据结构 |
+| `src/shader/`、`src/res/` | 构建期内嵌 shader、运行期字体资源 |
+| `Examples/` | 可运行示例（默认不参与构建） |
+| `Test/` | 单元测试与后端测试 |
+
+完整分层、对象模型、数据流与多窗口约束见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。
+可运行的最小示例见 **[Examples/DataDrivenMultiWindow](Examples/DataDrivenMultiWindow/README.md)**。
 
 ## 功能描述
 
@@ -73,6 +101,39 @@ rxRuntimeDestroy(runtime);
 
 销毁顺序是契约：Session 早于 Surface，Surface 早于 Runtime。
 违反时 DLL 会记录错误并拒绝销毁（例如表面上还绑着 Session），而不是留下半死对象。
+
+### 数据提交的三种方式
+
+| 方式 | 入口 | 适用场景 |
+|------|------|----------|
+| 瞬态 | `rxSessionAllocTransient` + `rxSessionSubmit` | 每帧都变：预览线、橡皮筋、覆盖层 |
+| 常驻 + 增量 | `GeometryStore` + `DrawList` + `rxSessionSubmitDrawList` | 帧间基本不变：文档几何、场景主体 |
+| 离屏 | `rxTextureCreateRenderTarget` + `rxSessionSetRenderTarget` + `rxSessionReadPixelsFromTexture` | 截图、导出、高分辨率 3D |
+
+同一帧可以混用瞬态与常驻路径；两者在各自提交内按 `sortKey` 排序。
+
+### 多窗口最小流程
+
+```c
+// 1 个 Runtime + N 个 Surface/Session：共享设备、几何仓与绘制列表
+SurfaceHandle surfaceA = rxSurfaceCreate(runtime, &surfaceDescA);
+SurfaceHandle surfaceB = rxSurfaceCreate(runtime, &surfaceDescB);
+SessionHandle sessionA = rxSessionCreate(&sessionDescA);
+SessionHandle sessionB = rxSessionCreate(&sessionDescB);
+
+for (;;) {
+    rxSessionBeginFrame(sessionA);
+    rxSessionSubmitDrawList(sessionA, sharedList, viewBoundsA);
+    rxSessionEndFrame(sessionA);
+
+    rxSessionBeginFrame(sessionB);
+    rxSessionSubmitDrawList(sessionB, sharedList, viewBoundsB);
+    rxSessionEndFrame(sessionB);
+}
+```
+
+约束：**一个 Surface 只能绑定一个 Session**；单窗口多视口（分屏）当前不支持，
+需要多个 Surface。完整示例见 `Examples/DataDrivenMultiWindow`。
 
 ### 渲染流程
 
@@ -756,7 +817,8 @@ GLSL 字符串字面量提取出来的独立文件。`world_point_p3c3.frag` 已
 
 DLL 不再从磁盘读取字体。原先 `renderCreateDevice` 用 `std::filesystem` 从可执行文件路径推导
 目录再读 `default_screen_font.ttf`，这让 DLL 依赖运行目录布局，在 macOS `.app` bundle 下极易失效。
-现改为由宿主通过 `rxFontLoad(runtime, fontData, dataSize, pixelHeight)` 以内存数据注入。
+现改为由宿主通过 `rxFontCreate(runtime, &fontDesc, &font)` 以内存数据注入
+（`FontDesc::data` / `dataBytes` / `pixelHeight`）。
 `src/res/default_screen_font.ttf` 保留在仓库中供宿主取用，但不再由构建复制或安装。
 
 ### 测试构建
@@ -767,6 +829,20 @@ find_package(GTest QUIET)
 # 全工程唯一测试开关：BUILD_TESTS=ON 且找到 GTest 时才构建 Test/
 add_subdirectory(Test)
 ```
+
+### 示例构建
+
+示例默认不参与构建。打开 `BUILD_RENDERX_EXAMPLES` 后生成
+`RenderxExampleDataDrivenMultiWindow`：
+
+```bash
+cmake -S Renderx -B Renderx/build -DBUILD_RENDERX_EXAMPLES=ON
+cmake --build Renderx/build --config Release --target RenderxExampleDataDrivenMultiWindow
+./Renderx/build/bin_Qt6/Release/RenderxExampleDataDrivenMultiWindow
+```
+
+示例用 Null 后端，无 GPU / 窗口依赖，演示数据提交、增量更新与多窗口共享。
+说明见 `Examples/DataDrivenMultiWindow/README.md`。
 
 ## API 概要
 
@@ -794,7 +870,7 @@ add_subdirectory(Test)
 | `rxPipelineGetDefault` | 取 15 条内建管线之一的索引 |
 | `rxTextureCreate` / `rxTextureDestroy` / `rxTextureUpdate` | RGBA8 纹理。销毁时其绑定组一并失效 |
 | `rxMaterialAdd` / `rxMaterialUpdate` | 线宽/点大小/颜色。索引 0 保留为「无材质」 |
-| `rxFontLoad` | 以内存数据注入字体（DLL 不做文件 IO）。**当前返回 `ErrorUnsupportedBackend`**，见下 |
+| `rxFontCreate` / `rxFontDestroy` | 以内存数据注入字体（DLL 不做文件 IO）。`sdfPadding=0` 生成覆盖率图集，`>0` 生成距离场图集；句柄归 Runtime 所有 |
 
 ### Surface：窗口表面
 
@@ -830,7 +906,7 @@ CAD 的负载是后者占绝大多数，10 万条图元改一条时前者要重�
 |------|------|
 | `rxGeometryStoreCreate` / `rxGeometryStoreDestroy` | 可增量更新的顶点/索引仓。翻倍扩容，上限由 `maxBytes` 限定 |
 | `rxGeometryStoreGetBuffer` | 取仓当前底层缓冲句柄。扩容后句柄数值保持稳定，一般不需要重取 |
-| `rxGeometryAlloc` | 分配一块。返回 `ErrorGeometryStoreGrown`（**正数，非失败**）表示分配成功且底层缓冲已替换 |
+| `rxGeometryAlloc` | 分配一块。返回 `ErrorGeometryStoreGrown`（**正数，非失败**）表示分配成功且底层缓冲已扩容；公共 `BufferHandle` 数值不变，已发出的 `GeometryBlock::buffer` 无需刷新 |
 | `rxGeometryWrite` | 写入块内数据。只登记脏区间，不立即上传 |
 | `rxGeometryFree` | 释放一块。空闲表与相邻空洞合并，避免碎片累积 |
 | `rxGeometryFlush` | 主动刷脏区。正常不需要调用——Session 提交前会自动刷；仅帧外批量建场景时用 |
@@ -951,11 +1027,12 @@ rxSessionSubmit（同一帧可多次）
 rxSessionEndFrame
   ├─ ICommandList::endRenderPass()
   ├─ IGpuDevice::submitFrame()         只提交，不呈现
-  └─ ISurface::present()               GL: swapBuffers / Metal: presentDrawable / VK: queuePresent
+  └─ ISurface::present()               GL: flush（swap 由宿主完成）/ Metal: presentDrawable / 离屏: 跳过
 ```
 
-「提交」与「呈现」分离是多窗口共享资源的前提：N 个 Session 可以各自录制并提交后
-再统一呈现，设备不与任何一个窗口绑死。
+「提交」与「呈现」在 RHI 内部分离，设备不与任何一个窗口绑死。公共 API 目前由
+`rxSessionEndFrame` 连续完成两者，没有单独的 present 函数；多窗口共享的是 Runtime
+的设备与资源，各窗口仍按 Session 依次 Begin / Submit / End。
 
 绑定状态在帧内做冗余消除：管线、顶点缓冲（含偏移）、纹理绑定组、pushConstant
 块各自只在变化时重新提交；换管线后统一重推一次，而不是逐后端推理哪些绑定还有效。
@@ -963,7 +1040,7 @@ rxSessionEndFrame
 ### Shader 列表
 
 所有 RT shader 通过 `#include "rx_push_constants.glsl"` 共用同一个 std140
-pushConstant 块（`uView` / `uViewport` / `uPointSize` / `uSdfScale`）。
+pushConstant 块（`uView` / `uViewport` / `uPointSize` / `uPad0` + 3D 材质段，共 128 字节）。
 
 | 内建管线 | 顶点 | 片段 | 用途 |
 |----------|------|------|------|
@@ -1090,6 +1167,13 @@ render pass 内做缓冲拷贝），而且每帧无条件重传——光照 UBO 
 
 **顶点是世界坐标**：没有 per-draw 的 model 矩阵。宿主的网格顶点本来就存世界空间，
 顶点着色器只做 `uView * pos`，法线直接透传。
+
+## 相关文档
+
+- `ARCHITECTURE.md`：框架分层、对象模型、数据流、增量与多窗口约束
+- `Examples/DataDrivenMultiWindow/README.md`：可运行示例与真实窗口接入
+- `Docs/03-渲染主链/新渲染架构.md`：目标设计与决策依据
+- `Docs/03-渲染主链/RenderX解耦方案.md`：与宿主 / RenderBridge 的解耦背景
 
 ## 版本信息
 

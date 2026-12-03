@@ -478,6 +478,13 @@ install(DIRECTORY include/render
     DESTINATION include
 )
 
+# ==================== 示例 ====================
+# 示例不进入默认构建：它依赖 Null 后端做无头演示，但不应影响宿主产物。
+# 打开方式：cmake -S Renderx -B Renderx/build -DBUILD_RENDERX_EXAMPLES=ON
+if(BUILD_RENDERX_EXAMPLES)
+    add_subdirectory(Examples/DataDrivenMultiWindow)
+endif()
+
 # ==================== 测试配置 ====================
 # 测试是否构建统一由 BUILD_TESTS 与 RENDERX 模块键决定，独立构建不再局部强制开启。
 #

@@ -80,7 +80,7 @@ namespace Render
             ErrorAbiVersionMismatch = -9,
             /// 交换链尺寸失效，调用 rxSurfaceResize 后重试本帧
             ErrorSurfaceOutOfDate = -10,
-            /// 几何仓扩容，底层缓冲句柄被替换（非失败）。旧 GeometryBlock::buffer 需通过 rxGeometryStoreGetBuffer 刷新。
+            /// 几何仓扩容（非失败）。公共 BufferHandle 数值保持不变，已发出的 GeometryBlock::buffer 无需刷新。
             ErrorGeometryStoreGrown = 1,
         };
 
@@ -1067,9 +1067,9 @@ namespace Render
             /**
              * @brief 在仓内分配一块
              *
-             * @return Ok；`ErrorGeometryStoreGrown` 表示分配成功但底层缓冲已被替换，
-             *         调用方需刷新此前持有的所有 GeometryBlock::buffer；
-             *         `ErrorOutOfMemory` 表示达到 maxBytes 上限。
+             * @return Ok；`ErrorGeometryStoreGrown` 表示分配成功但底层缓冲已扩容，
+             *         公共 BufferHandle 数值保持不变，此前持有的 GeometryBlock::buffer
+             *         无需刷新；`ErrorOutOfMemory` 表示达到 maxBytes 上限。
              */
             RENDER_API RxResult rxGeometryAlloc(
                 RuntimeHandle runtime, GeometryStoreHandle store, uint64_t sizeBytes, GeometryBlock* out);
