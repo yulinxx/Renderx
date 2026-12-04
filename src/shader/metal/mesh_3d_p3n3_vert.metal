@@ -48,7 +48,9 @@ struct FrameUniforms
 
     float4 uViewPosMinBrightness;  // offset 128：xyz=viewPos，w=minBrightness
     float uExposure;               // offset 144
-    float uLightingPad0[3];        // offset 148-159：尾占位（4 对齐，不能用 float3）
+    float uLightingShininess;      // offset 148：设置页"光泽度"，默认 32 即 1 倍
+    float uViewLightIntensity;     // offset 152：视角补光强度
+    uint uLightingFlags;           // offset 156：bit0 = 视角补光启用
 };
 // 钉死与 Lighting3DDesc 的 160 字节约定（renderx.h 有同名 static_assert）
 static_assert(sizeof(FrameUniforms) == 160, "FrameUniforms must be 160 bytes, same as Lighting3DDesc");

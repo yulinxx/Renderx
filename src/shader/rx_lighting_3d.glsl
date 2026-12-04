@@ -28,12 +28,17 @@
 //   uMinBrightness     140..143
 //   uExposure          144..147
 //   uLightingShininess 148..151
-//   uLightingPad0      152..159
+//   uViewLightIntensity 152..155
+//   uLightingFlags     156..159
 // 合计 160 字节。
+//
+// 尾部这两个字段占的是原先 uLightingPad0 的位置：加视角补光时块尺寸不能变
+// （宿主按 160 字节 ABI 传，测试 RxRuntime 的 Lighting3DDescMatchesStd140Layout
+// 逐字段锁偏移），正好 152..159 的 8 字节预留没被用掉。
 //
 // 成员命名注意：无实例名的 uniform block，成员名进全局命名空间，因此本块的
 // 成员名不得与 rx_push_constants.glsl 的任何成员重名（两者会同时出现在
-// P3N3 网格 shader 里）。这也是占位字段叫 uLightingPad0 而不是 uPad0 的原因。
+// P3N3 网格 shader 里）。占位字段原先叫 uLightingPad0 而不是 uPad0 也是这个原因。
 //
 // 块名必须是 FrameUniforms：GL 后端按名字解析 block index
 // （见 rxInternal.h 的 kFrameUniformBlockName）。
@@ -73,13 +78,8 @@ layout(std140) uniform FrameUniforms
     /// 高光指数基准（设置页"光泽度"），默认 32 与网格材质默认值一致，
     /// 因此默认值下高光表现与只按材质算完全相同。见 mesh_3d_p3n3.frag。
     float uLightingShininess;
-    /// 占位，让块尺寸与 C++ 侧的 160 字节一致。
-    ///
-    /// 名字必须带 Lighting 前缀：无实例名的 uniform block，其成员名进的是
-    /// **全局命名空间**。同时包含本文件与 rx_push_constants.glsl 的 shader
-    /// （即所有 P3N3 网格 shader），若两个块都叫 uPad0，GLSL 会报
-    /// "would shadow a previous declaration" 而整条管线建不出来 ——
-    /// 表现为 3D 模型完全不显示。见 RxRuntimeTests 的
-    /// SharedUniformBlockMembersDoNotCollide。
-    uvec2 uLightingPad0;
+    /// 视角补光强度：方向恒为「表面 → 相机」，只填暗部。0 表示不贡献。
+    float uViewLightIntensity;
+    /// 标志位：bit0 = 视角补光启用。其余位保留，宿主必须写 0。
+    uint uLightingFlags;
 };

@@ -1,9 +1,13 @@
 // 3D 网格 / P3N3 —— 片段阶段，Blinn-Phong 光照
 //
-// 与 GLSL 版（src/shader/mesh_3d_p3n3.frag）逐行对应。
+// 与 GLSL 版（src/shader/mesh_3d_p3n3.frag）逐行对应。两端画面必须一致：
+// 同一个模型在 Windows（GL）与 macOS（Metal）上换后端不该变样，因此这里的
+// 每个取舍都对齐 GLSL 版的注释，不要单边"顺手改好"。
+//
 // 光照模型：
 //   - 环境光：uAmbientColor * uAmbientIntensity
 //   - 三个方向光（Key/Fill/Rim）：Lambert 漫反射 + Blinn-Phong 高光
+//   - 视角补光：方向 = 表面→相机，只填暗部（见 rxViewLightAmount）
 //   - 材质：pc.uMatDiffuse（漫反射）+ pc.uMatAmbient（环境系数）+ pc.uMatSpecular（高光颜色/指数）
 
 #include <metal_stdlib>
@@ -43,33 +47,77 @@ struct FrameUniforms
 
     float4 uViewPosMinBrightness;  // offset 128：xyz=viewPos，w=minBrightness
     float uExposure;               // offset 144
-    float uLightingPad0[3];        // offset 148-159：尾占位（4 对齐，不能用 float3）
+    float uLightingShininess;      // offset 148：设置页"光泽度"，默认 32 即 1 倍
+    float uViewLightIntensity;     // offset 152：视角补光强度
+    uint uLightingFlags;           // offset 156：bit0 = 视角补光启用
 };
 static_assert(sizeof(FrameUniforms) == 160, "FrameUniforms must be 160 bytes, same as Lighting3DDesc");
 
-// 计算一个方向光的贡献
-float3 calcDirectionalLight(float3 N, float3 V, float3 L,
-                              float3 lightColor, float lightIntensity,
-                              float3 matDiffuse, float3 matSpecular, float shininess,
-                              bool specularEnabled)
+/// 网格材质的默认光泽度，与 GLSL 版 rxDefaultShininess 一致
+constant float rxDefaultShininess = 32.0;
+
+struct RxShadeResult
 {
-    // Lambert 漫反射
-    float NdotL = dot(N, L);
-    float diffuse = max(NdotL, 0.0);
+    float3 color;
+    /// 该光源"照亮了多少"的标量（与材质无关），供视角补光判断是否还需要补
+    float litAmount;
+};
 
-    float3 diffuseContrib = matDiffuse * lightColor * lightIntensity * diffuse;
+/// 计算一个方向光的贡献。
+///
+/// 双面语义：由调用方按 [[front_facing]] 把背面法线翻向观察者（见 fs_main），
+/// 这里只做 max(N·L, 0)。GLSL 版走的是另一条路（|N·L|），两端只在
+/// "正面朝前、光在背后"这一种情形下结论不同 —— 这是迁移时就存在的差异，
+/// 不是本次引入；Metal 侧由 Mesh3DDoubleSidedLightsBackFacingQuad 与
+/// Mesh3DLightingFollowsLightDirection 锁着，改动前请先确认两端的取舍。
+RxShadeResult rxShadeDirectional(float3 N, float3 V, float3 L,
+                                 float3 lightColor, float lightIntensity,
+                                 float3 matDiffuse, float3 matSpecular, float matShininess,
+                                 bool specularEnabled, float specularIntensity,
+                                 float shininessBase)
+{
+    RxShadeResult out;
+    out.color = float3(0.0);
 
-    // Blinn-Phong 高光
-    float3 specularContrib = float3(0.0);
-    if (specularEnabled && shininess > 0.0)
+    float diffuse = max(dot(N, L), 0.0);
+
+    out.color = matDiffuse * lightColor * (lightIntensity * diffuse);
+    // Rec.601 亮度把光色折成标量，彩色光同样参与"是否已照亮"的判断
+    out.litAmount = lightIntensity * dot(lightColor, float3(0.299, 0.587, 0.114)) * diffuse;
+
+    // 高光不按 NdotL > 0 门控（同 GLSL 版），且必须乘 uSpecularIntensity：
+    // 漏掉它会让设置页的"高光强度"在 Metal 上完全失效。
+    if (specularEnabled)
     {
-        float3 H = normalize(V + L);  // 半程向量
+        float3 H = normalize(V + L);
         float NdotH = max(dot(N, H), 0.0);
+        // 传 0（零初始化的 Lighting3DDesc）按基准处理，否则高光会被拉成一片糊
+        float base = shininessBase > 0.0 ? shininessBase : rxDefaultShininess;
+        float shininess = max(matShininess * (base / rxDefaultShininess), 1.0);
         float spec = pow(NdotH, shininess);
-        specularContrib = matSpecular * lightColor * lightIntensity * spec;
+        out.color += matSpecular * lightColor * (spec * lightIntensity * specularIntensity);
     }
+    return out;
+}
 
-    return diffuseContrib + specularContrib;
+/// 视角补光：方向恒为「表面 → 相机」，按 (1 - 已照亮量) 衰减，只填暗部。
+/// 与 GLSL 版 rxViewLightAmount 完全一致。
+///
+/// 注意 MSL 里 FrameUniforms 的成员不是全局变量（GLSL 的无实例名 uniform 块是），
+/// 所以强度与标志位必须显式传进来。
+///
+/// 这里的 |N·V| 用 abs：法线已经按 front_facing 翻过，abs 只是让"相机贴到
+/// 表面内部"这种退化情形不至于整片变黑，不改变正常视角下的结果。
+float rxViewLightAmount(float3 N, float3 V, float litAmount, float viewLightIntensity,
+                        uint lightingFlags)
+{
+    if ((lightingFlags & 1u) == 0u || viewLightIntensity <= 0.0)
+    {
+        return 0.0;
+    }
+    float facing = abs(dot(N, V));
+    float fill = clamp(1.0 - litAmount, 0.0, 1.0);
+    return viewLightIntensity * fill * facing;
 }
 
 fragment float4 fs_main(RxFragmentIn in [[stage_in]],
@@ -79,27 +127,39 @@ fragment float4 fs_main(RxFragmentIn in [[stage_in]],
                         constant FrameUniforms& frame [[buffer(17)]],
                         bool frontFacing [[front_facing]])
 {
-    float3 N = normalize(in.vNormal);
-    float3 V = normalize(frame.uViewPosMinBrightness.xyz - in.vWorldPos);
+    // 退化法线兜底：导入网格里存在零长法线，normalize 得到 NaN 会让整个三角面
+    // 变成黑洞。GLSL 版有同样的护栏，这里不能省。
+    float3 N = in.vNormal;
+    if (!(dot(N, N) > 1e-6))
+    {
+        N = float3(0.0, 0.0, 1.0);
+    }
+    N = normalize(N);
+
+    // 视线方向同理：相机恰好落在表面上时差向量为零
+    float3 toEye = frame.uViewPosMinBrightness.xyz - in.vWorldPos;
+    float3 V = (dot(toEye, toEye) > 1e-6) ? normalize(toEye) : float3(0.0, 0.0, 1.0);
 
     // 从 float4 同槽字段解包：xyz 是向量、w 是标量（uint 标志位按位重解释）
     const bool ambientEnabled = as_type<uint>(frame.uAmbientColorEnabled.w) != 0;
     const float3 ambientColor = frame.uAmbientColorEnabled.xyz;
     const float minBrightness = frame.uViewPosMinBrightness.w;
+    const bool doubleSided = frame.uDoubleSided != 0;
+    const bool specularEnabled = frame.uSpecularEnabled != 0;
+
+    // 双面光照：背面把法线翻向观察者，而不是让整片变黑。
+    // Metal 没有 gl_FrontFacing 内置变量，正面朝向通过片元函数的
+    // [[front_facing]] 参数传入；何为正面由管线的 frontFacingWinding 决定。
+    if (doubleSided && !frontFacing)
+    {
+        N = -N;
+    }
 
     // 材质参数
     float3 matDiffuse = pc.uMatDiffuse.rgb;
     float3 matAmbient = pc.uMatAmbient.rgb;  // xyz only
     float3 matSpecular = pc.uMatSpecular.rgb;
     float shininess = pc.uMatSpecular.w;
-
-    // 如果是双面渲染，翻转背面法线。
-    // Metal 没有 gl_FrontFacing 内置变量，正面朝向通过片元函数的
-    // [[front_facing]] 参数传入；何为正面由管线的 frontFacingWinding 决定。
-    if (frame.uDoubleSided != 0 && !frontFacing)
-    {
-        N = -N;
-    }
 
     // 初始化颜色
     float3 color = float3(0.0);
@@ -111,41 +171,51 @@ fragment float4 fs_main(RxFragmentIn in [[stage_in]],
     }
 
     // 三个方向光
+    float litAmount = 0.0;
     if (as_type<uint>(frame.uKeyLight.directionAndEnabled.w) != 0)
     {
-        float3 L = normalize(frame.uKeyLight.directionAndEnabled.xyz);
-        color += calcDirectionalLight(N, V, L,
-                                      frame.uKeyLight.colorAndIntensity.xyz,
-                                      frame.uKeyLight.colorAndIntensity.w,
-                                      matDiffuse, matSpecular, shininess,
-                                      frame.uSpecularEnabled != 0);
+        RxShadeResult r = rxShadeDirectional(N, V, normalize(frame.uKeyLight.directionAndEnabled.xyz),
+                                             frame.uKeyLight.colorAndIntensity.xyz,
+                                             frame.uKeyLight.colorAndIntensity.w,
+                                             matDiffuse, matSpecular, shininess,
+                                             specularEnabled, frame.uSpecularIntensity,
+                                             frame.uLightingShininess);
+        color += r.color;
+        litAmount += r.litAmount;
     }
 
     if (as_type<uint>(frame.uFillLight.directionAndEnabled.w) != 0)
     {
-        float3 L = normalize(frame.uFillLight.directionAndEnabled.xyz);
-        color += calcDirectionalLight(N, V, L,
-                                      frame.uFillLight.colorAndIntensity.xyz,
-                                      frame.uFillLight.colorAndIntensity.w,
-                                      matDiffuse, matSpecular, shininess,
-                                      frame.uSpecularEnabled != 0);
+        RxShadeResult r = rxShadeDirectional(N, V, normalize(frame.uFillLight.directionAndEnabled.xyz),
+                                             frame.uFillLight.colorAndIntensity.xyz,
+                                             frame.uFillLight.colorAndIntensity.w,
+                                             matDiffuse, matSpecular, shininess,
+                                             specularEnabled, frame.uSpecularIntensity,
+                                             frame.uLightingShininess);
+        color += r.color;
+        litAmount += r.litAmount;
     }
 
     if (as_type<uint>(frame.uRimLight.directionAndEnabled.w) != 0)
     {
-        float3 L = normalize(frame.uRimLight.directionAndEnabled.xyz);
-        color += calcDirectionalLight(N, V, L,
-                                      frame.uRimLight.colorAndIntensity.xyz,
-                                      frame.uRimLight.colorAndIntensity.w,
-                                      matDiffuse, matSpecular, shininess,
-                                      frame.uSpecularEnabled != 0);
+        RxShadeResult r = rxShadeDirectional(N, V, normalize(frame.uRimLight.directionAndEnabled.xyz),
+                                             frame.uRimLight.colorAndIntensity.xyz,
+                                             frame.uRimLight.colorAndIntensity.w,
+                                             matDiffuse, matSpecular, shininess,
+                                             specularEnabled, frame.uSpecularIntensity,
+                                             frame.uLightingShininess);
+        color += r.color;
+        litAmount += r.litAmount;
     }
 
-    // 最小亮度（避免全黑）
-    color = max(color, float3(minBrightness));
+    // 视角补光：只走漫反射，不产生高光（理由同 GLSL 版）
+    color += matDiffuse * rxViewLightAmount(N, V, litAmount,
+                                           frame.uViewLightIntensity, frame.uLightingFlags);
 
-    // 曝光
+    // 顺序必须与 GLSL 版一致：先曝光，再抬下限。
+    // 反过来的话曝光 < 1 时下限会被一起压掉，暗腔重新变黑。
     color *= frame.uExposure;
+    color = max(color, float3(minBrightness));
 
     // 透明度来自材质 alpha
     return float4(color, pc.uMatDiffuse.a);

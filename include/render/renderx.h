@@ -628,8 +628,24 @@ namespace Render
             /// 着色器按 matShininess * (shininess / 32) 取指数，默认 32 即 1 倍、
             /// 画面与只按材质算时完全一致。
             float shininess;
-            /// 占位，把结构体尺寸补到 16 的倍数，与 std140 块尺寸一致
-            uint32_t _pad0[2];
+            /**
+             * 视角补光（headlight）强度。方向恒等于「表面 → 相机」，因此相机转到
+             * 模型哪一侧，哪一侧就被照亮：主光/补光都是世界空间固定方向，模型
+             * 一转，背光面就只剩环境光，深腔与侧壁几乎看不见。
+             *
+             * 补光按「这一面已被照亮多少」反比衰减（见 mesh_3d_p3n3.frag 的
+             * rxViewLightAmount），只填暗部、不给受光面继续加亮度，避免过曝。
+             * 0 表示关闭。
+             */
+            float viewLightIntensity;
+            /**
+             * 标志位。bit0 = 视角补光启用（其余位保留，必须写 0）。
+             *
+             * 与 viewLightIntensity 分开而不是用「强度为 0 即关闭」：强度是连续量，
+             * 关灯后用户再调强度滑块时不该顺带把灯重新点亮——这一点与三盏方向光
+             * 的 enabled 语义一致。
+             */
+            uint32_t lightingFlags;
         };
 
         static_assert(sizeof(Lighting3DDesc) == 160, "Lighting3DDesc ABI size changed");

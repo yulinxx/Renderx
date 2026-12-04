@@ -439,7 +439,7 @@ namespace
         /// 传入别的方向即可验证「direction 真的被读取」——若字段偏移错位，
         /// 切换方向不会改变画面。
         void applyKeyLight3D(float dirX = 0.0f, float dirY = 0.0f, float dirZ = 1.0f,
-                             uint32_t doubleSided = 1)
+                             uint32_t doubleSided = 1, float viewLightIntensity = 0.0f)
         {
             Lighting3DDesc lighting{};
             lighting.ambientColor[0] = lighting.ambientColor[1] = lighting.ambientColor[2] = 0.0f;
@@ -457,6 +457,9 @@ namespace
             lighting.viewPos[2] = 2.0f;
             lighting.minBrightness = 0.0f;
             lighting.exposure = 1.0f;
+            // 视角补光：默认关（0），传正值时同时打开标志位 bit0
+            lighting.viewLightIntensity = viewLightIntensity;
+            lighting.lightingFlags = viewLightIntensity > 0.0f ? 1u : 0u;
             rxSessionSetLighting3D(session, &lighting);  // 该接口按契约返回 void
         }
 
@@ -1104,6 +1107,47 @@ TEST_F(MetalOffscreenFixture, Mesh3DLightingFollowsLightDirection)
     // 顺带确认两帧不是「都黑」（否则上面的失败信息会指向错误的方向）
     EXPECT_NE(std::memcmp(lit.data(), unlit.data(), lit.size()), 0)
         << "The image did not change at all after switching the key light direction: the shader may not read direction";
+}
+
+/**
+ * 视角补光（headlight）：主光在背后时，面向相机的这一面只剩环境光。
+ *
+ * 这就是"模型转到背光面就看不见了"的场景 —— 三盏方向光都是世界空间固定方向，
+ * 相机绕到背光侧之后，没有任何光源指向观察者。补光的方向恒为「表面 → 相机」，
+ * 所以无论怎么转，正在看的那一面总有光。
+ *
+ * 三段断言：
+ *   1. 补光关闭 → 全黑（基线：证明黑不是别的原因造成的）；
+ *   2. 补光强度 1 → 回到材质漫反射色（红），证明补光字段真的被着色器读到
+ *      （偏移错位时这里仍是黑的）；
+ *   3. 已受光的面不叠加补光：0.4 红材质在主光打满时仍是 0.4（102），
+ *      而不是 0.8 —— 这条锁住 litAmount 衰减，防止补光把受光面推过曝。
+ */
+TEST_F(MetalOffscreenFixture, Mesh3DViewLightFillsTheSideFacingTheCamera)
+{
+    const uint16_t meshPipeline = rxPipelineGetDefault(runtime, DefaultPipeline::Mesh3D);
+    ASSERT_NE(meshPipeline, 0u) << "Mesh3D pipeline was not created (missing mesh_3d_p3n3 metallib)";
+
+    const uint16_t redMaterial = addSolidMaterial(1.0f, 0.0f, 0.0f);
+
+    // 1) 主光在背后、补光关：全黑
+    applyKeyLight3D(0.0f, 0.0f, -1.0f, /*doubleSided*/ 0, /*viewLightIntensity*/ 0.0f);
+    drawSingleQuad(redMaterial, meshPipeline, 0.5f, rxMakeSortKey(10, 0, 0, 0));
+    const std::vector<uint8_t> dark = readback();
+    expectPixel(dark, 32, 32, 0, 0, 0, 255, "key light behind, view light off: surface unlit");
+
+    // 2) 同样的光，打开视角补光：面向相机的这一面被填亮
+    applyKeyLight3D(0.0f, 0.0f, -1.0f, /*doubleSided*/ 0, /*viewLightIntensity*/ 1.0f);
+    drawSingleQuad(redMaterial, meshPipeline, 0.5f, rxMakeSortKey(10, 0, 0, 0));
+    const std::vector<uint8_t> filled = readback();
+    expectPixel(filled, 32, 32, 255, 0, 0, 255, "view light fills the side facing the camera");
+
+    // 3) 已受光面不叠加：主光打满 + 补光满强度，仍是材质本色 0.4
+    const uint16_t dimRedMaterial = addSolidMaterial(0.4f, 0.0f, 0.0f);
+    applyKeyLight3D(0.0f, 0.0f, 1.0f, /*doubleSided*/ 0, /*viewLightIntensity*/ 1.0f);
+    drawSingleQuad(dimRedMaterial, meshPipeline, 0.5f, rxMakeSortKey(10, 0, 0, 0));
+    const std::vector<uint8_t> lit = readback();
+    expectPixel(lit, 32, 32, 102, 0, 0, 255, "view light must not brighten an already lit surface");
 }
 
 /**

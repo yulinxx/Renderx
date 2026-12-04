@@ -368,6 +368,12 @@ TEST(RxRuntime, Lighting3DDescMatchesStd140Layout)
     EXPECT_EQ(offsetof(Lighting3DDesc, viewPos), 128u);
     EXPECT_EQ(offsetof(Lighting3DDesc, minBrightness), 140u);
     EXPECT_EQ(offsetof(Lighting3DDesc, exposure), 144u);
+    EXPECT_EQ(offsetof(Lighting3DDesc, shininess), 148u);
+    // 视角补光占的是原 _pad0 的 8 字节：块仍是 160 字节，但偏移必须与
+    // rx_lighting_3d.glsl / metal 的 FrameUniforms 对齐，否则补光强度会被
+    // 读成相邻字段（表现为「补光开关不生效」或「亮度乱跳」）
+    EXPECT_EQ(offsetof(Lighting3DDesc, viewLightIntensity), 152u);
+    EXPECT_EQ(offsetof(Lighting3DDesc, lightingFlags), 156u);
 
     EXPECT_EQ(offsetof(DirectionalLight3D, direction), 0u);
     EXPECT_EQ(offsetof(DirectionalLight3D, enabled), 12u);

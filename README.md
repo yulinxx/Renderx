@@ -1147,7 +1147,8 @@ pushConstant 块（`uView` / `uViewport` / `uPointSize` / `uPad0` + 3D 材质段
 `PushConstants` 与 `FrameUniforms` 都是**无实例名**的 uniform 块，成员名进的是
 全局命名空间，因此两个块的成员名不得重复 —— 同时包含二者的 P3N3 网格 shader
 会直接编译失败（`would shadow a previous declaration`），管线建不出来，
-表现为 3D 模型完全不显示。占位字段因此分别叫 `uPad0` / `uLightingPad0`。
+表现为 3D 模型完全不显示。因此光照块里的字段一律带 `uLighting` / `uView` 前缀
+（历史上的占位字段叫 `uLightingPad0`，加视角补光时那两个字段占的就是它的位置）。
 这条只在 GL/Metal 上暴露（Null 后端不编译 GLSL），锁它的用例是
 `AnonymousUniformBlockMembersDoNotCollide`，直接扫嵌进二进制的展开后源码。
 
@@ -1160,6 +1161,23 @@ render pass 内做缓冲拷贝），而且每帧无条件重传——光照 UBO 
 （无光 + 曝光 0）而一律画成纯黑：深色背景下的表现是「模型看不见」，
 但不吃光照的 `Highlight3D` 选中线框照常显示，很容易被误判成「几何没上传」。
 锁这条时机的用例是 `BeginFrameUploadsLighting3DBeforeAnyMeshDraw`。
+
+**2b. 视角补光（headlight）**
+
+三盏方向光都是**世界空间**固定方向：模型一转，背光面就只剩环境光
+（材质 ambient 0.2 × 强度 0.3 ≈ 0.06），深腔与侧壁看不出形状，这正是
+「转到背面就看不见模型」的成因。`viewLightIntensity` 补的就是这一块：
+方向恒为「表面 → 相机」，相机转到哪一侧就照亮哪一侧。
+
+它不是简单地加一盏灯 —— 那样受光面会直接过曝（主光 1.0 + 补光 0.35 > 1）。
+着色器按 `litAmount`（三盏灯累加的、与材质无关的照明量）算
+`clamp(1 - litAmount, 0, 1)` 作为衰减：受光面补光贡献 0、画面与不加补光时
+完全一致；背光面补光满强度。锁这条的用例是
+`Mesh3DViewLightFillsTheSideFacingTheCamera`（含「已受光面不叠加」一段）。
+
+`viewLightIntensity` 与 `lightingFlags` 两个字段占的是 `Lighting3DDesc`
+尾部原 `_pad0` 的 8 字节，块仍是 160 字节：宿主按固定大小传，
+`RxRuntime.Lighting3DDescMatchesStd140Layout` 逐字段锁偏移。
 
 **3. 材质是 per-draw 的**
 
