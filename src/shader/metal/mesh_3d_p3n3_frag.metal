@@ -106,16 +106,17 @@ RxShadeResult rxShadeDirectional(float3 N, float3 V, float3 L,
 /// 注意 MSL 里 FrameUniforms 的成员不是全局变量（GLSL 的无实例名 uniform 块是），
 /// 所以强度与标志位必须显式传进来。
 ///
-/// 这里的 |N·V| 用 abs：法线已经按 front_facing 翻过，abs 只是让"相机贴到
-/// 表面内部"这种退化情形不至于整片变黑，不改变正常视角下的结果。
+/// 与 GLSL 版 rxViewLightAmount 的 ndotv 判定保持一致：双面模式下取 |N·V|
+/// （法线已按 front_facing 翻过，abs 只是兜住"相机贴到表面内部"的退化情形），
+/// 单面模式取 max(N·V, 0)，背向相机的面不吃补光。
 float rxViewLightAmount(float3 N, float3 V, float litAmount, float viewLightIntensity,
-                        uint lightingFlags)
+                        uint lightingFlags, bool doubleSided)
 {
     if ((lightingFlags & 1u) == 0u || viewLightIntensity <= 0.0)
     {
         return 0.0;
     }
-    float facing = abs(dot(N, V));
+    float facing = doubleSided ? abs(dot(N, V)) : max(dot(N, V), 0.0);
     float fill = clamp(1.0 - litAmount, 0.0, 1.0);
     return viewLightIntensity * fill * facing;
 }
@@ -210,7 +211,8 @@ fragment float4 fs_main(RxFragmentIn in [[stage_in]],
 
     // 视角补光：只走漫反射，不产生高光（理由同 GLSL 版）
     color += matDiffuse * rxViewLightAmount(N, V, litAmount,
-                                           frame.uViewLightIntensity, frame.uLightingFlags);
+                                           frame.uViewLightIntensity, frame.uLightingFlags,
+                                           doubleSided);
 
     // 顺序必须与 GLSL 版一致：先曝光，再抬下限。
     // 反过来的话曝光 < 1 时下限会被一起压掉，暗腔重新变黑。
