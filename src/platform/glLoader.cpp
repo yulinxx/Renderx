@@ -220,10 +220,5 @@ extern "C" bool gl_loader_load(GLFuncs* out, void* getProcAddress)
 
     // 关键入口缺失即视为加载失败：后续所有绘制都会静默无效，
     // 早失败比在渲染期空指针崩溃好。
-    if (!f.GenBuffers || !f.BindVertexArray || !f.UseProgram)
-    {
-        return false;
-    }
-
-    return true;
+    return f.GenBuffers && f.BindVertexArray && f.UseProgram;
 }
