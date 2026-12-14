@@ -476,6 +476,7 @@ install(TARGETS ${PROJECT_NAME}
 # 安装头文件目录
 install(DIRECTORY include/render
     DESTINATION include
+    COMPONENT Development
 )
 
 # ==================== 示例 ====================
